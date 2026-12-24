@@ -120,7 +120,8 @@ pub fn call_mut_root(env: Env, s: State, r: Request, arg: std.meta.Expr) fails {
     loop (e: std.meta.Expr = arg, steps: u64 = 0) {
         if steps >= env.d.exprs.len() || e.id >= env.d.exprs.len() { fail missing(site(arg), blood.Construct.Malformed) }
         match env.d.exprs[e.id] {
-            std.meta.ExprNode.Field { base } | std.meta.ExprNode.Index { base } | std.meta.ExprNode.ByteSlice { base, .. } => continue(base, steps + 1u64)
+            .Field { base, .. } | .Index { base, .. } | .ByteSlice { base, .. } => continue(base, steps + 1)
+            .Block { stmts, has_tail, tail } if stmts.len() == 0 && has_tail => continue(tail, steps + 1)
             // A `const` is `.rodata`: no `mut` argument may name it, whatever is cut from it
             // (`f(mut RO[0..1])`). The ownership pass proves every indirect path (`let s = RO`).
             std.meta.ExprNode.Def { target: ref_ } => {
@@ -146,8 +147,57 @@ pub fn call_mut_root(env: Env, s: State, r: Request, arg: std.meta.Expr) fails {
     }
 }
 
-pub fn call_indexed(env: Env, arg: std.meta.Expr) -> bool fails { blood.Unsupported } {
+/// Unwraps empty-statement `{ e }` blocks so a bare block stays equivalent to `(e)` in `mut`
+/// argument positions.
+priv fn call_peel_bare_block(env: Env, arg: std.meta.Expr) -> std.meta.Expr fails { blood.Unsupported } {
     loop (e: std.meta.Expr = arg, steps: u64 = 0) {
+        if steps >= env.d.exprs.len() || e.id >= env.d.exprs.len() { fail missing(site(arg), .Malformed) }
+        match env.d.exprs[e.id] {
+            .Block { stmts, has_tail, tail } if stmts.len() == 0 && has_tail => continue(tail, steps + 1)
+            _ => break e
+        }
+    }
+}
+
+/// Whether `arg` (after peeling empty-statement `{ e }` blocks and `Field`/`Index`/`ByteSlice`
+/// projections) is rooted at a control-flow, block, scoping, or failure-handling expression that
+/// yields a temporary value rather than a mutable place.
+priv fn call_mut_non_place(env: Env, arg: std.meta.Expr) -> bool fails { blood.Unsupported } {
+    loop (e: std.meta.Expr = arg, steps: u64 = 0) {
+        if steps >= env.d.exprs.len() || e.id >= env.d.exprs.len() { fail missing(site(arg), .Malformed) }
+        match env.d.exprs[e.id] {
+            .Field { base, .. } | .Index { base, .. } | .ByteSlice { base, .. } => continue(base, steps + 1)
+            .Block { stmts, has_tail, tail } => {
+                if stmts.len() == 0 && has_tail { continue(tail, steps + 1) }
+                break true
+            }
+            .If | .Match | .TailLoop | .For | .FailValue | .Try | .Propagate
+            | .ProvideItems | .Provide | .WithTimeout | .Scope | .All | .Race | .Region
+            | .Let | .Defer | .Errdefer | .Destructure => break true
+            _ => break false
+        }
+    }
+}
+
+/// Refuses `arg` with `InvalidInoutArgument` at `at` when `call_mut_non_place` flags it.
+priv fn call_reject_non_place_mut(env: Env, arg: std.meta.Expr, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if call_mut_non_place(env, arg)? {
+        fail reject(at, .InvalidInoutArgument, [])
+    }
+}
+
+/// Whether a method dot-call at `at` has a receiver AST flagged by `call_mut_non_place`.
+priv fn call_dot_recv_non_place(env: Env, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let .Expr(raw_id) = at else { return false }
+    let id = raw_id.to_u64()
+    if id >= env.d.exprs.len() { return false }
+    let .Call { args, .. } = env.d.exprs[id] else { return false }
+    args.len() != 0 && call_mut_non_place(env, args[0].value)?
+}
+
+pub fn call_indexed(env: Env, arg: std.meta.Expr) -> bool fails { blood.Unsupported } {
+    let start = call_peel_bare_block(env, arg)?
+    loop (e: std.meta.Expr = start, steps: u64 = 0) {
         if steps >= env.d.exprs.len() || e.id >= env.d.exprs.len() { fail missing(site(arg), blood.Construct.Malformed) }
         match env.d.exprs[e.id] {
             std.meta.ExprNode.Index { .. } => break true
@@ -158,7 +208,8 @@ pub fn call_indexed(env: Env, arg: std.meta.Expr) -> bool fails { blood.Unsuppor
 }
 
 pub fn call_element_place(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    let place = assign_address(env, mut s, r)?
+    let inner = call_peel_bare_block(env, r.expr)?
+    let place = assign_address(env, mut s, child_mode(r, inner, r.ctx.elab))?
     v_like(mut s, VShape.Use { place, access: blood.Binder.View, copy: false }, place, r.expr)
 }
 
@@ -691,8 +742,9 @@ pub fn call_arg_expr(env: Env, mut s: State, r: Request, i: u64) -> u32 fails { 
 pub fn call_arg_mut_expr(env: Env, mut s: State, r: Request, i: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
     call_mut_root(env, s, r, r.expr)?
     let first = s.vals.len()
-    let sliced = r.expr.id < env.d.exprs.len() && env.d.exprs[r.expr.id] is std.meta.ExprNode.ByteSlice
-    try { if sliced { byte_slice_mut(env, mut s, r)? } else { expr(env, mut s, r)? } } catch {
+    let inner = call_peel_bare_block(env, r.expr)?
+    let sliced = env.d.exprs[inner.id] is .ByteSlice
+    try { if sliced { byte_slice_mut(env, mut s, child_mode(r, inner, r.ctx.elab))? } else { expr(env, mut s, r)? } } catch {
         blood.Rejected { diags } => fail blood.Rejected { diags: call_mut_sealed(env, s, call_arg_range(move diags, i), r.expr, first) }
         blood.Unsupported { feature, site: blame, rule } => fail blood.Unsupported { feature, site: blame, rule }
     }

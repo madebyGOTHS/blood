@@ -96,6 +96,7 @@ priv fn coerce_mut_slice_place(env: Env, mut s: State, read: u32, read_ty: blood
     }
     let place = v_new(mut s, VShape.Place { local, path: path.clone() }, vt, base)
     assign_unsealed(env, s, place, base)?
+    call_reject_non_place_mut(env, base, at)?
     v_settle_indexes(env, mut s, place)?
     (local, path)
 }
@@ -116,6 +117,14 @@ priv fn byte_slice_with(env: Env, mut s: State, r: Request, base: std.meta.Expr,
         expr(env, mut s, child(r, base, lent))?
     }
     let read_ty = known_ty(mut s, read, site(base))?
+    if mut_arg && !v_is_dead(s, read) {
+        if is_view_str_ty(s.b.g.types, read_ty) {
+            fail reject(site(r.expr), .CannotMutateImmutableBorrow, [.Word("this argument is behind a read-only `view`, so it cannot be sliced `mut`")])
+        }
+        if s.b.g.types.nodes[blood.Ordinal.index(read_ty)] is .Str {
+            fail reject(site(r.expr), .InvalidInoutArgument, [])
+        }
+    }
     let (op, b, out_ty, tail): (str, u32, blood.TyId, SliceEnd) = if expected is Option.Some(want) && is_view_str_ty(s.b.g.types, want)
         && (s.b.g.types.nodes[blood.Ordinal.index(read_ty)] is blood.TyNode.Str || is_view_str_ty(s.b.g.types, read_ty)) {
         let sb = if s.b.g.types.nodes[blood.Ordinal.index(read_ty)] is blood.TyNode.Str {

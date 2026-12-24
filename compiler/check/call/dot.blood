@@ -1189,8 +1189,10 @@ pub fn validate_dot_candidate(env: Env, s: State, kind: DotResolveKind, member: 
                 }
             }
             let is_place = receiver.to_u64() < s.vals.len() && s.vals[receiver.to_u64()].shape is VShape.Place
-            if dot_receiver_is_mut(t.sig.node, member) && !is_place && copy_place(env.d, s, receiver) is .None {
-                fail reject(at, blood.Code.InvalidInoutArgument, [])
+            if dot_receiver_is_mut(t.sig.node, member)
+                && ((!is_place && copy_place(env.d, s, receiver) is .None) || call_dot_recv_non_place(env, at)?)
+            {
+                fail reject(at, .InvalidInoutArgument, [])
             }
             t
         }
