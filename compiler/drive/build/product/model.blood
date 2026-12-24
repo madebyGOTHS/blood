@@ -243,6 +243,17 @@ fn build_product_kind_ok(kind: blood.drive_core.LinkKind) -> bool {
     kind is .Executable | .CDylib | .Dylib | .StaticLib
 }
 
+/// Whether environment knobs require running emit instead of reusing or saving a cached build
+/// artifact (verification modes, staging/freshness flags, or emit-time side-effect outputs such as
+/// `BLOOD_DEV_STATS` and `BLOOD_BUDGET_AUDIT`).
+priv fn build_cache_env_bypassed() -> bool needs { std.os.Libc } {
+    !(blood.drive_core.VerifyMode.from_env() is .Remember) ||
+        blood.drive_core.env_is_one("BLOOD_KEEP_STAGE") ||
+        blood.drive_core.env_is_one("BLOOD_DEV_FRESH") ||
+        blood.drive_core.env_text("BLOOD_DEV_STATS") != "" ||
+        blood.drive_core.env_text("BLOOD_BUDGET_AUDIT") != ""
+}
+
 fn build_product_file(dir: str, slot: blood_core.ContentDigest) -> CheckoutFile {
     CheckoutFile { path: "$dir/finished/${qv2_hex(slot)}", limit: blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD }
 }
@@ -268,8 +279,7 @@ fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str
     // A C header rides a native link only: [[build_product_header]] stamps it beside the library.
     if emit_header is .Some(_) && parsed_t.is_wasm() { return .None }
     if host_t.is_apple() && blood.drive_core.env_text("TOOLCHAINS") != "" { return .None }
-    if !(blood.drive_core.VerifyMode.from_env() is .Remember) { return .None }
-    if blood.drive_core.env_is_one("BLOOD_KEEP_STAGE") || blood.drive_core.env_is_one("BLOOD_DEV_FRESH") || blood.drive_core.env_text("BLOOD_DEV_STATS") != "" { return .None }
+    if build_cache_env_bypassed() { return .None }
     let cwd = blood.drive_core.call_cwd() ?? return .None
     let root_key = checkout_dir_key(disk, root) ?? root
     let slot_bytes: Vec<u8> = []
