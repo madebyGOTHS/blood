@@ -1277,8 +1277,7 @@ test "split_views takes a literal separator and lends the parts of its own s" {
 }
 
 /// `push_byte` and the ASCII halves of `push_char`/`push_ascii` append one byte each with no
-/// heap block, so a byte loop builds `s` in place; a non-ASCII scalar still goes through
-/// `from_scalar`.
+/// heap block, so a byte loop builds `s` in place; a non-ASCII scalar appends its 2 to 4 bytes.
 test "push_byte, push_char and push_ascii append one byte each" {
     let s: str = ""
     s.push_byte('A')
@@ -2874,6 +2873,61 @@ test "push_scalar and push_bool match from_scalar, replace invalid scalars, and 
     buf.push_bool(false)
     assert std.perf.heap_allocs() == a0
     assert buf.len == 26u64 && buf.byte(0u64) == 0u8 && buf.byte(1u64) == 0x7Fu8 && buf.ends_with("truefalse")
+}
+
+/// Appends `cp` twice to a copy of `base` through `push_scalar`, and through `push_char` when `cp`
+/// is a `Char`, and compares both with a `concat` of `from_scalar`. The second append finds room in
+/// any block the first one took.
+priv fn check_push_scalar_onto(base: str, cp: u32) needs { std.test.Asserts } {
+    let encoded = std.text.from_scalar(cp)
+    let want = base.concat(encoded).concat(encoded)
+    let got = base.clone()
+    got.push_scalar(cp)
+    got.push_scalar(cp)
+    assert got == want && got.len() == want.len()
+    if cp < 0xD800 || (cp > 0xDFFF && cp <= 0x10FFFF) {
+        let by_char = base.clone()
+        by_char.push_char(std.text.Char(cp))
+        by_char.push_char(std.text.Char(cp))
+        assert by_char == want
+    }
+}
+
+priv const PUSH_SCALAR_EDGES: [u32; 14] = [
+    0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xD800, 0xDFFF, 0xE000, 0xFFFF, 0x10000, 0x3FFFF, 0x10FFFF, 0x110000,
+    std.u32.MAX,
+]
+
+test "push_scalar and push_char match from_scalar around the 23-byte inline limit" {
+    for cp in PUSH_SCALAR_EDGES {
+        check_push_scalar_onto("", cp)
+        for n in 18..=25 { check_push_scalar_onto(std.text.repeat("a", n), cp) }
+    }
+}
+
+test "push_scalar fills a heap string's last bytes in place and grows only when they run out" {
+    for cp in PUSH_SCALAR_EDGES {
+        let encoded = std.text.from_scalar(cp)
+        for spare in 0..=4 {
+            let head = std.text.repeat("a", 56 - spare)
+            let want = head.concat(encoded)
+            let s = std.text.with_capacity(56)
+            s.push(head)
+            let before = std.perf.heap_allocs()
+            s.push_scalar(cp)
+            let grew = std.perf.heap_allocs() - before
+            assert s == want
+            assert grew == (if encoded.len() > spare { 1 } else { 0 })
+
+            // A cleared string keeps its block, and an append to a clone leaves the original alone.
+            let copy = s.clone()
+            copy.push_scalar(cp)
+            assert copy == want.concat(encoded) && s == want
+            s.clear()
+            s.push_scalar(cp)
+            assert s == encoded
+        }
+    }
 }
 
 test "push_utf8 appends valid slices and leaves target untouched on Malformed" {

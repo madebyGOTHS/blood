@@ -83,23 +83,34 @@ pub fn std.text.push_byte(mut s: str, b: u8) requires b < 128 {
     s.push(ch)
 }
 
+/// Appends the UTF-8 encoding of `c` (1 to 4 bytes), as [[std.text.push_scalar]] does.
 pub fn std.text.push_char(mut s: str, c: std.text.Char) {
-    if c < 128 {
-        s.push_byte(c.to_u8());
-    } else {
-        s.push(std.text.from_scalar(c));
-    }
+    s.push_scalar(c);
 }
 
 /// Appends the UTF-8 encoding of `c` (1 to 4 bytes). A surrogate (`0xD800..=0xDFFF`) or a value
 /// past `U+10FFFF` appends `U+FFFD`, matching [[std.text.from_scalar]] and
-/// [[std.bytes.Bytes.push_scalar]]. ASCII values go through [[std.text.push_byte]].
-@inline
+/// [[std.bytes.Bytes.push_scalar]]. ASCII values go through [[std.text.push_byte]]. Every other
+/// width has its own [[std.text.push]] of a fixed-size array, so its length is a constant and an
+/// append that fits stores the bytes with no `from_scalar` or `memmove` call. `@inline(always)`
+/// because plain `@inline` leaves callers outside `std` a call per character.
+@inline(always)
 pub fn std.text.push_scalar(mut s: str, c: u32) {
-    if c < 128u32 {
+    if c < 0x80 {
         s.push_byte(c.to_u8());
+    } else if c < 0x800 {
+        s.push(raw_str_view([0xC0 | (c >> 6).to_u8(), 0x80 | (c & 0x3F).to_u8()]));
+    } else if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) {
+        s.push("\u{FFFD}");
+    } else if c < 0x10000 {
+        s.push(raw_str_view([
+            0xE0 | (c >> 12).to_u8(), 0x80 | ((c >> 6) & 0x3F).to_u8(), 0x80 | (c & 0x3F).to_u8(),
+        ]));
     } else {
-        s.push(std.text.from_scalar(c));
+        s.push(raw_str_view([
+            0xF0 | (c >> 18).to_u8(), 0x80 | ((c >> 12) & 0x3F).to_u8(),
+            0x80 | ((c >> 6) & 0x3F).to_u8(), 0x80 | (c & 0x3F).to_u8(),
+        ]));
     }
 }
 
